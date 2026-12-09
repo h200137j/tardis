@@ -156,6 +156,8 @@
 
 .mg-stop--plain { border-color: var(--border-strong); color: var(--text); }
 
+.mg-key:last-child:nth-child(odd) { grid-column: span 2; }
+
 .mg-actions {
   grid-column: span 5;
   display: grid;

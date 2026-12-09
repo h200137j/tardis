@@ -6,6 +6,8 @@ export function Cancel():Promise<void>;
 
 export function CheckForUpdate():Promise<main.UpdateInfo>;
 
+export function DownloadPublicFolder():Promise<void>;
+
 export function GetConfig():Promise<main.Config>;
 
 export function GetMobileQR():Promise<string>;

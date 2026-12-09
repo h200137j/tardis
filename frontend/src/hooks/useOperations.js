@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
 import {
-  SyncDatabase, SyncToTest, SyncAndImportLocal, PickFile, ImportLocal, Cancel,
+  SyncDatabase, SyncToTest, DownloadPublicFolder, SyncAndImportLocal, PickFile, ImportLocal, Cancel,
   GetConfig, SetActiveProject, GetMobileQR, GetMobileURL, GetVersion,
 } from '../../wailsjs/go/main/App'
 
@@ -13,6 +13,7 @@ export const PHASES = {
   downloading: { label: 'DOWNLOADING', color: '#35C8FF' },
   streaming:   { label: 'STREAMING',   color: '#35C8FF' },
   importing:   { label: 'IMPORTING',   color: '#3DE8A0' },
+  extracting:  { label: 'EXTRACTING',  color: '#3DE8A0' },
 }
 
 export function fmtMB(bytes) {
@@ -126,6 +127,7 @@ function phaseFor(sync, lastText) {
   if (text.includes('dump'))     return 'dumping'
   if (text.includes('download')) return 'downloading'
   if (text.includes('import'))   return 'importing'
+  if (text.includes('extract'))  return 'extracting'
   return 'connecting'
 }
 
@@ -211,9 +213,18 @@ export function useOperations() {
     fn:             () => {},
   })
 
-  const anyBusy = [prod, test, pull, importSync].some(s => s.status === STATUS.RUNNING)
-  const active  = [importSync, pull, test, prod].find(s => s.status === STATUS.RUNNING)
-    ?? [importSync, pull, test, prod].find(s => s.logs.length > 0)
+  const files = useSync({
+    progressEvent:  'files:progress',
+    doneEvent:      'files:done',
+    errorEvent:     'files:error',
+    cancelledEvent: 'files:cancelled',
+    transferEvent:  'files:transfer',
+    fn:             DownloadPublicFolder,
+  })
+
+  const anyBusy = [prod, test, pull, importSync, files].some(s => s.status === STATUS.RUNNING)
+  const active  = [files, importSync, pull, test, prod].find(s => s.status === STATUS.RUNNING)
+    ?? [files, importSync, pull, test, prod].find(s => s.logs.length > 0)
     ?? prod
 
   const switchProject = async (id) => {
@@ -252,11 +263,12 @@ export function useOperations() {
     { key: 'push',   title: 'Push to test',    sub: 'Replaces the test database',     sync: test,       start: test.run },
     { key: 'import', title: 'Pull and import', sub: 'Production to local MySQL',      sync: pull,       start: pull.run },
     { key: 'file',   title: 'Import file',     sub: '.sql or .sql.gz to local MySQL', sync: importSync, start: pickAndImport },
+    { key: 'files',  title: 'Download files',  sub: 'Production files to local folder', sync: files, start: files.run },
   ]
 
   return {
     projects, activeProjectId, version, reloadConfig, switchProject,
-    prod, test, pull, importSync, anyBusy, active, actions,
+    prod, test, pull, importSync, files, anyBusy, active, actions,
     activeAction: actions.find(a => a.sync === active),
     activeProject: projects.find(p => p.id === activeProjectId),
     pickAndImport, cancel: () => Cancel(),

@@ -208,6 +208,7 @@
 .fieldset--prod  legend::before { background: var(--danger);  box-shadow: 0 0 8px var(--danger-dim); }
 .fieldset--test  legend::before { background: var(--amber);   box-shadow: 0 0 8px var(--amber-glow); }
 .fieldset--local legend::before { background: var(--success); box-shadow: 0 0 8px var(--success-dim); }
+.fieldset--files legend::before { background: #35C8FF; box-shadow: 0 0 8px rgba(53, 200, 255, 0.4); }
 .fieldset--mobile legend::before { background: var(--accent); box-shadow: 0 0 8px var(--accent-glow); }
 
 /* ── Field ── */

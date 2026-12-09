@@ -125,6 +125,8 @@ func (ms *MobileServer) handleTrigger(w http.ResponseWriter, r *http.Request) {
 			ms.app.SyncDatabase()
 		case "test":
 			ms.app.SyncToTest()
+		case "files":
+			ms.app.DownloadPublicFolder()
 		}
 	}()
 
@@ -336,6 +338,13 @@ footer{padding:16px 20px;text-align:center;font-size:11px;color:var(--muted)}
         <span style="display:flex;flex-direction:column;gap:2px">
           <span style="font-size:15px;font-weight:600">Push to Test Server</span>
           <span style="font-size:12px;color:var(--muted);font-weight:400">production → test server</span>
+        </span>
+      </button>
+      <button class="op-btn" id="btn-files" onclick="trigger('files')">
+        <span style="font-size:22px;flex-shrink:0">📁</span>
+        <span style="display:flex;flex-direction:column;gap:2px">
+          <span style="font-size:15px;font-weight:600">Download Files</span>
+          <span style="font-size:12px;color:var(--muted);font-weight:400">production files folder → ~/Downloads</span>
         </span>
       </button>
     </div>

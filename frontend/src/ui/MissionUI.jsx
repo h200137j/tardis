@@ -84,6 +84,7 @@ function Servers({ project }) {
     { name: 'Production', host: project?.production?.server_ip, db: project?.production?.db_name },
     { name: 'Test server', host: project?.test?.server_ip, db: project?.test?.db_name },
     { name: 'Local MySQL', host: 'This computer', db: project?.local?.db_name },
+    { name: 'Files', host: project?.files?.server_ip || project?.production?.server_ip, db: project?.files?.public_path },
   ]
   return (
     <section className="mg-tile mg-servers">

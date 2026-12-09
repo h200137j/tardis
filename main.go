@@ -25,8 +25,8 @@ func init() {
 //go:embed all:frontend/dist
 var assets embed.FS
 
-// version is injected at build time via -ldflags "-X main.version=v1.1.5"
-var version = "v1.1.5"
+// version is injected at build time via -ldflags "-X main.version=v1.1.6"
+var version = "v1.1.6"
 
 func main() {
 	app := NewApp()

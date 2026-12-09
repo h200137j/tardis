@@ -10,6 +10,10 @@ export function CheckForUpdate() {
   return window['go']['main']['App']['CheckForUpdate']();
 }
 
+export function DownloadPublicFolder() {
+  return window['go']['main']['App']['DownloadPublicFolder']();
+}
+
 export function GetConfig() {
   return window['go']['main']['App']['GetConfig']();
 }

@@ -5,11 +5,13 @@ import './SettingsView.css'
 const EMPTY_SERVER = {
   server_ip: '',
   ssh_user: '',
+  ssh_port: 22,
   ssh_password: '',
   private_key_path: '',
   db_name: '',
   db_user: '',
   db_password: '',
+  public_path: '',
 }
 
 const DEFAULT_LOCAL = {
@@ -19,6 +21,7 @@ const DEFAULT_LOCAL = {
   db_pass:          '',
   save_dump:   false,
   skip_tables: [],
+  public_path: '',
 }
 
 const newProject = (id, name = 'New Project') => ({
@@ -27,6 +30,7 @@ const newProject = (id, name = 'New Project') => ({
   production: { ...EMPTY_SERVER },
   test:       { ...EMPTY_SERVER },
   local:      { ...DEFAULT_LOCAL },
+  files:      { ...EMPTY_SERVER },
 })
 
 const DEFAULT_FORM = {
@@ -54,6 +58,7 @@ export default function SettingsView() {
             production: { ...EMPTY_SERVER, ...(p.production || {}) },
             test:       { ...EMPTY_SERVER, ...(p.test || {}) },
             local:      { ...DEFAULT_LOCAL, ...(p.local || {}) },
+            files:      { ...EMPTY_SERVER, ...(p.files || {}) },
           }))
           const active_project_id = cfg.active_project_id || projects[0].id
           setForm({ projects, active_project_id })
@@ -186,6 +191,11 @@ export default function SettingsView() {
           onChange={(k, v) => set('test', k, v)}
         />
 
+        <FilesFieldset
+          values={proj.files}
+          onChange={(k, v) => set('files', k, v)}
+        />
+
         <fieldset className="fieldset fieldset--local">
           <legend>Local Import</legend>
           <div className="fieldset-columns">
@@ -226,6 +236,11 @@ export default function SettingsView() {
                   value={(proj.local.skip_tables || []).join(', ')}
                   onChange={e => set('local', 'skip_tables', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
                   placeholder="sessions, logs, cache" />
+              </Field>
+              <Field label="Local Files Folder Path" hint="Where Download files puts production files, e.g. the public folder of your local repo. Leave blank to just keep the .tar.gz in ~/Downloads">
+                <input type="text" value={proj.local.public_path || ''}
+                  onChange={e => set('local', 'public_path', e.target.value)}
+                  placeholder="/home/you/projects/app/storage/app/public" />
               </Field>
             </div>
           </div>
@@ -283,6 +298,8 @@ function ServerFieldset({ legend, tone, values, onChange }) {
               placeholder="ubuntu" />
           </Field>
 
+          <PortField value={values.ssh_port} onChange={v => onChange('ssh_port', v)} />
+
           <Field label="SSH Password" hint="Leave blank if using a private key">
             <PasswordInput value={values.ssh_password}
               onChange={e => onChange('ssh_password', e.target.value)}
@@ -319,6 +336,82 @@ function ServerFieldset({ legend, tone, values, onChange }) {
         </div>
       </div>
     </fieldset>
+  )
+}
+
+// Server that holds uploaded files. SSH left blank = use the production login.
+function FilesFieldset({ values, onChange }) {
+  return (
+    <fieldset className="fieldset fieldset--files">
+      <legend>Files Server</legend>
+      <p className="mobile-desc">
+        Used by Download files. Leave the SSH fields blank if the files are on the production server.
+      </p>
+
+      <div className="fieldset-columns">
+        <div className="fieldset-col">
+          <p className="col-label">SSH</p>
+
+          <Field label="Server IP / Hostname" hint="Blank = production server">
+            <input type="text" value={values.server_ip}
+              onChange={e => onChange('server_ip', e.target.value)}
+              placeholder="Same as production" />
+          </Field>
+
+          <Field label="SSH Username">
+            <input type="text" value={values.ssh_user}
+              onChange={e => onChange('ssh_user', e.target.value)}
+              placeholder="ubuntu" />
+          </Field>
+
+          <PortField value={values.ssh_port} onChange={v => onChange('ssh_port', v)} />
+
+          <Field label="SSH Password" hint="Leave blank if using a private key">
+            <PasswordInput value={values.ssh_password}
+              onChange={e => onChange('ssh_password', e.target.value)}
+              autoComplete="current-password" />
+          </Field>
+
+          <Field label="Private Key Path" hint="e.g. ~/.ssh/id_rsa">
+            <input type="text" value={values.private_key_path}
+              onChange={e => onChange('private_key_path', e.target.value)}
+              placeholder="~/.ssh/id_rsa" />
+          </Field>
+        </div>
+
+        <div className="fieldset-col">
+          <p className="col-label">Folder</p>
+
+          <Field label="Files Folder Path" required hint="Absolute path on the files server, e.g. /var/www/app/storage/app">
+            <input type="text" value={values.public_path || ''}
+              onChange={e => onChange('public_path', e.target.value)}
+              placeholder="/var/www/app/storage/app" />
+          </Field>
+        </div>
+      </div>
+    </fieldset>
+  )
+}
+
+// SSH port; blank or invalid input is stored as 22.
+function PortField({ value, onChange }) {
+  const [text, setText] = useState(String(value || 22))
+  useEffect(() => { setText(String(value || 22)) }, [value])
+  return (
+    <Field label="SSH Port" hint="Default 22">
+      <input type="text" inputMode="numeric" value={text}
+        onChange={e => {
+          const t = e.target.value.replace(/[^0-9]/g, '').slice(0, 5)
+          setText(t)
+          const n = parseInt(t, 10)
+          if (n >= 1 && n <= 65535) onChange(n)
+        }}
+        onBlur={() => {
+          const n = parseInt(text, 10)
+          if (!(n >= 1 && n <= 65535)) { setText('22'); onChange(22) }
+        }}
+        placeholder="22" />
+    </Field>
   )
 }
 

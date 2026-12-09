@@ -62,7 +62,7 @@ function PhoneIcon() {
 export default function HomeView({ ops }) {
   const {
     projects, activeProjectId, version, switchProject,
-    prod, test, pull, importSync, anyBusy, active,
+    prod, test, pull, importSync, files, anyBusy, active,
     qrOpen, qrImg, qrUrl, qrLoading, toggleQR,
   } = ops
   const handlePickAndImport = ops.pickAndImport
@@ -146,6 +146,16 @@ export default function HomeView({ ops }) {
           disabled={anyBusy}
           onClick={test.run}
         />
+        <ActionCard
+          wide
+          icon={<FolderIcon />}
+          title="Download Files"
+          sub="Production files folder → ~/Downloads"
+          busyLabel="Downloading..."
+          status={files.status}
+          disabled={anyBusy}
+          onClick={files.run}
+        />
       </div>
 
       {/* Import local */}
@@ -211,7 +221,7 @@ export default function HomeView({ ops }) {
   )
 }
 
-function ActionCard({ icon, title, sub, busyLabel, status, disabled, onClick }) {
+function ActionCard({ icon, title, sub, busyLabel, status, disabled, onClick, wide }) {
   const isBusy = status === STATUS.RUNNING
   const label = isBusy          ? busyLabel
     : status === STATUS.DONE    ? '✓ Done'
@@ -221,7 +231,7 @@ function ActionCard({ icon, title, sub, busyLabel, status, disabled, onClick }) 
 
   return (
     <button
-      className={`action-card ${isBusy ? 'busy' : ''} ${status === STATUS.ERROR ? 'errored' : ''}`}
+      className={`action-card ${wide ? 'action-card--wide' : ''} ${isBusy ? 'busy' : ''} ${status === STATUS.ERROR ? 'errored' : ''}`}
       onClick={onClick}
       disabled={disabled}
     >

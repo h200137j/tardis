@@ -252,6 +252,8 @@
   gap: 12px;
 }
 
+.action-card--wide { grid-column: 1 / -1; }
+
 .action-card {
   display: flex;
   align-items: center;

@@ -1,17 +1,20 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,11 +29,15 @@ import (
 type ServerConfig struct {
 	ServerIP    string `json:"server_ip"`
 	SSHUser     string `json:"ssh_user"`
+	SSHPort     int    `json:"ssh_port"` // 0 = default 22
 	SSHPassword string `json:"ssh_password"`
 	PrivateKey  string `json:"private_key_path"`
 	DBName      string `json:"db_name"`
 	DBUser      string `json:"db_user"`
 	DBPassword  string `json:"db_password"`
+	// PublicPath is the absolute path of the folder holding uploaded files
+	// (documents, images). Only used for the files server.
+	PublicPath string `json:"public_path"`
 }
 
 // LocalConfig holds settings for importing into the local machine's MySQL.
@@ -41,6 +48,9 @@ type LocalConfig struct {
 	DBPass          string   `json:"db_pass"`
 	SaveDump   bool     `json:"save_dump"`
 	SkipTables []string `json:"skip_tables"`
+	// PublicPath is the local folder that downloaded production files are
+	// extracted into. Empty means "just keep the archive in ~/Downloads".
+	PublicPath string `json:"public_path"`
 }
 
 // Project groups production/test/local configs under a user-defined name.
@@ -50,6 +60,20 @@ type Project struct {
 	Production ServerConfig `json:"production"`
 	Test       ServerConfig `json:"test"`
 	Local      LocalConfig  `json:"local"`
+	// Files is the server holding uploaded files. SSH fields left blank fall
+	// back to the production login; DB fields are unused.
+	Files ServerConfig `json:"files"`
+}
+
+// filesServer returns the SSH login and folder used by DownloadPublicFolder.
+func (p Project) filesServer() ServerConfig {
+	srv := p.Files
+	if srv.ServerIP == "" {
+		srv.ServerIP, srv.SSHUser = p.Production.ServerIP, p.Production.SSHUser
+		srv.SSHPassword, srv.PrivateKey = p.Production.SSHPassword, p.Production.PrivateKey
+		srv.SSHPort = p.Production.SSHPort
+	}
+	return srv
 }
 
 // Config is the top-level config persisted to disk.
@@ -237,6 +261,15 @@ func (a *App) loadConfig() error {
 			a.config.ActiveProjectID = "default"
 		}
 	}
+	// Migrate the files folder path from the production section
+	// to its own files server section.
+	for i := range a.config.Projects {
+		p := &a.config.Projects[i]
+		if p.Files.PublicPath == "" && p.Production.PublicPath != "" {
+			p.Files.PublicPath = p.Production.PublicPath
+		}
+		p.Production.PublicPath = ""
+	}
 	if a.config.ActiveProjectID == "" && len(a.config.Projects) > 0 {
 		a.config.ActiveProjectID = a.config.Projects[0].ID
 	}
@@ -324,6 +357,8 @@ func opFromEvent(event string) string {
 		return "pull"
 	case strings.HasPrefix(event, "import:"):
 		return "import"
+	case strings.HasPrefix(event, "files:"):
+		return "files"
 	}
 	return ""
 }
@@ -405,12 +440,20 @@ func buildSSHClientConfig(s ServerConfig) (*ssh.ClientConfig, error) {
 	}, nil
 }
 
+// port returns the configured SSH port, defaulting to 22.
+func (s ServerConfig) port() int {
+	if s.SSHPort > 0 && s.SSHPort < 65536 {
+		return s.SSHPort
+	}
+	return 22
+}
+
 func dialSSH(s ServerConfig) (*ssh.Client, error) {
 	cfg, err := buildSSHClientConfig(s)
 	if err != nil {
 		return nil, err
 	}
-	return ssh.Dial("tcp", fmt.Sprintf("%s:22", s.ServerIP), cfg)
+	return ssh.Dial("tcp", net.JoinHostPort(s.ServerIP, strconv.Itoa(s.port())), cfg)
 }
 
 func runSSHCommand(client *ssh.Client, cmd string) error {
@@ -830,6 +873,258 @@ func (a *App) SyncDatabase() error {
 	return nil
 }
 
+// ── DownloadPublicFolder: prod files folder → ~/Downloads ─────────────────────
+//
+// Streams `tar | gzip` straight from the SSH session into a local .tar.gz, so
+// nothing is written to the server's disk.
+
+// shellQuote wraps s in single quotes for safe use in a remote shell command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (a *App) DownloadPublicFolder() error {
+	ctx := a.newOpCtx()
+	proj := a.activeProject()
+	srv := proj.filesServer()
+
+	remoteDir := strings.TrimRight(strings.TrimSpace(srv.PublicPath), "/")
+	if srv.ServerIP == "" {
+		return a.fail("files:error", "files:progress", "No files server configured — set Files Server or Production Server in Settings")
+	}
+	if remoteDir == "" {
+		return a.fail("files:error", "files:progress", "Files folder path is not set — add it under Files Server in Settings")
+	}
+	if !strings.HasPrefix(remoteDir, "/") {
+		return a.fail("files:error", "files:progress", "Files folder path must be absolute (start with /): %s", remoteDir)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Could not resolve local path: %v", err)
+	}
+	label := filepath.Base(remoteDir)
+	if proj.Name != "" {
+		label = strings.ReplaceAll(proj.Name, " ", "_") + "_" + label
+	}
+	localFileName := fmt.Sprintf("%s_%s.tar.gz", label, time.Now().Format("2006-01-02_150405"))
+	localPath := filepath.Join(home, "Downloads", localFileName)
+
+	finished := false
+	defer func() {
+		if !finished {
+			cleanupLocal(localPath)
+		}
+		if ctx.Err() != nil {
+			a.emit("files:cancelled", "Operation cancelled.")
+		}
+	}()
+
+	a.emit("files:progress", "Connecting to files server "+srv.ServerIP+"...")
+	client, err := dialSSH(srv)
+	if err != nil {
+		return a.fail("files:error", "files:progress", "SSH connection failed: %v", err)
+	}
+	defer client.Close()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	qDir := shellQuote(remoteDir)
+	a.emit("files:progress", "Measuring "+remoteDir+"...")
+	sizeOut, err := runSSHCommandOutput(client, "test -d "+qDir+" && du -sb "+qDir+" | cut -f1")
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Folder not found on server: %s", remoteDir)
+	}
+	var total int64
+	fmt.Sscanf(strings.TrimSpace(sizeOut), "%d", &total)
+	a.emit("files:progress", fmt.Sprintf("Folder size %.1f MB (before compression)", float64(total)/1024/1024))
+
+	session, err := client.NewSession()
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Could not open SSH session: %v", err)
+	}
+	defer session.Close()
+
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Could not open stream: %v", err)
+	}
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
+
+	local, err := os.Create(localPath)
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Could not create local file: %v", err)
+	}
+	defer local.Close()
+
+	// Close the session on cancel so the blocked read returns.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			session.Close()
+		case <-stop:
+		}
+	}()
+
+	parent, base := filepath.Dir(remoteDir), filepath.Base(remoteDir)
+	// tar exits 1 when a file changes while being read (normal on a live
+	// server); only treat 2+ as a real failure.
+	cmd := fmt.Sprintf("set -o pipefail; { tar cf - -C %s %s; [ $? -le 1 ]; } | gzip -1", shellQuote(parent), shellQuote(base))
+	if err := session.Start(cmd); err != nil {
+		return a.fail("files:error", "files:progress", "Could not start archive: %v", err)
+	}
+
+	a.emit("files:progress", "Downloading archive...")
+	pw := &progressWriter{w: local, total: total, ctx: ctx, onBytes: func(b, t int64) {
+		// Compressed bytes against the uncompressed size: an estimate, so cap it.
+		if t > 0 && b > t {
+			t = b
+		}
+		a.emitTransfer("files:transfer", TransferProgress{Bytes: b, Total: t})
+	}}
+	_, copyErr := io.Copy(pw, stdout)
+	waitErr := session.Wait()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+	if copyErr != nil {
+		return a.fail("files:error", "files:progress", "Download failed: %v", copyErr)
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		return a.fail("files:error", "files:progress", "Archive failed on server: %s", msg)
+	}
+	if err := local.Close(); err != nil {
+		return a.fail("files:error", "files:progress", "Could not write local file: %v", err)
+	}
+
+	finished = true
+	a.emitTransfer("files:transfer", TransferProgress{Bytes: pw.written, Total: pw.written})
+
+	destDir := strings.TrimSpace(proj.Local.PublicPath)
+	if destDir == "" {
+		a.emit("files:done", fmt.Sprintf("Done! Saved %.1f MB to ~/Downloads/%s", float64(pw.written)/1024/1024, localFileName))
+		return nil
+	}
+	if strings.HasPrefix(destDir, "~/") {
+		destDir = filepath.Join(home, destDir[2:])
+	}
+	if !filepath.IsAbs(destDir) {
+		return a.fail("files:error", "files:progress", "Local files folder must be an absolute path: %s (archive kept in ~/Downloads/%s)", destDir, localFileName)
+	}
+
+	a.emit("files:progress", "Extracting into "+destDir+"...")
+	count, err := extractTarGz(ctx, localPath, destDir, func(b, t int64) {
+		a.emitTransfer("files:transfer", TransferProgress{Bytes: b, Total: t})
+	})
+	if ctx.Err() != nil {
+		a.emit("files:progress", fmt.Sprintf("Extraction stopped after %d files; archive kept in ~/Downloads/%s", count, localFileName))
+		return nil
+	}
+	if err != nil {
+		return a.fail("files:error", "files:progress", "Extract failed after %d files: %v (archive kept in ~/Downloads/%s)", count, err, localFileName)
+	}
+
+	os.Remove(localPath)
+	a.emit("files:done", fmt.Sprintf("Done! %d files copied into %s", count, destDir))
+	return nil
+}
+
+// extractTarGz unpacks a .tar.gz made by DownloadPublicFolder into destDir.
+// The archive's top-level folder is stripped, so its contents land directly
+// in destDir. Existing files are overwritten; files that exist only locally
+// are left alone. Returns the number of regular files written.
+func extractTarGz(ctx context.Context, archivePath, destDir string, onBytes func(bytes, total int64)) (int, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+
+	pr := &progressReader{r: &ctxReader{r: f, ctx: ctx}, total: info.Size(), onBytes: onBytes}
+	gz, err := pgzip.NewReader(pr)
+	if err != nil {
+		return 0, fmt.Errorf("not a valid archive: %w", err)
+	}
+	defer gz.Close()
+
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return 0, err
+	}
+	root := filepath.Clean(destDir)
+
+	count := 0
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return count, nil
+		}
+		if err != nil {
+			return count, err
+		}
+
+		// Strip the leading "<folder>/" component.
+		name := filepath.ToSlash(filepath.Clean(hdr.Name))
+		if i := strings.Index(name, "/"); i >= 0 {
+			name = name[i+1:]
+		} else {
+			continue // the top-level folder itself
+		}
+		target := filepath.Join(root, filepath.FromSlash(name))
+		if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
+			return count, fmt.Errorf("archive entry escapes destination: %s", hdr.Name)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return count, err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return count, err
+			}
+			mode := os.FileMode(hdr.Mode).Perm() | 0o600
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return count, err
+			}
+			_, err = io.Copy(out, tr)
+			cerr := out.Close()
+			if err != nil {
+				return count, err
+			}
+			if cerr != nil {
+				return count, cerr
+			}
+			count++
+		case tar.TypeSymlink:
+			// Only keep links that stay inside the folder.
+			linkTarget := filepath.Join(filepath.Dir(target), hdr.Linkname)
+			if filepath.IsAbs(hdr.Linkname) || !strings.HasPrefix(linkTarget, root+string(os.PathSeparator)) {
+				continue
+			}
+			os.MkdirAll(filepath.Dir(target), 0o755)
+			os.Remove(target)
+			os.Symlink(hdr.Linkname, target) // best effort (may fail on Windows)
+		}
+	}
+}
+
 // ── SyncToTest: test server SSHes into prod over LAN and pipes directly ─────────
 //
 // Data path: prod (mysqldump|gzip) ──LAN──▶ test (gunzip|mysql)
@@ -898,8 +1193,8 @@ func (a *App) SyncToTest() error {
 		defer runSSHCommandBestEffort(test, "rm -f "+tmpKey)
 
 		innerSSH = fmt.Sprintf(
-			"ssh -i %s -o StrictHostKeyChecking=no -o BatchMode=yes %s@%s",
-			tmpKey, prod.SSHUser, prod.ServerIP,
+			"ssh -i %s -p %d -o StrictHostKeyChecking=no -o BatchMode=yes %s@%s",
+			tmpKey, prod.port(), prod.SSHUser, prod.ServerIP,
 		)
 	} else {
 		// Password auth — generate a throwaway keypair on the test server,
@@ -941,8 +1236,8 @@ func (a *App) SyncToTest() error {
 		defer runSSHCommandBestEffort(prod, "sed -i '/tardis_temp_sync/d' ~/.ssh/authorized_keys")
 
 		innerSSH = fmt.Sprintf(
-			"ssh -i %s -o StrictHostKeyChecking=no -o BatchMode=yes %s@%s",
-			tmpKey, prod.SSHUser, prod.ServerIP,
+			"ssh -i %s -p %d -o StrictHostKeyChecking=no -o BatchMode=yes %s@%s",
+			tmpKey, prod.port(), prod.SSHUser, prod.ServerIP,
 		)
 	}
 
